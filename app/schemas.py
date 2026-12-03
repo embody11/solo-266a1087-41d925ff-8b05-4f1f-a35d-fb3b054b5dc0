@@ -61,6 +61,26 @@ class FlushResult(BaseModel):
     dirty: bool
 
 
+class ClaimRequest(BaseModel):
+    slots: list[int] = Field(
+        ...,
+        min_length=1,
+        description=(
+            "slot numbers to claim atomically; slot n is bit n%8 of byte "
+            "n//8 (slot 0 = LSB of byte 0), a 0 bit means free"
+        ),
+    )
+
+
+class ClaimResult(BaseModel):
+    page_id: str
+    claimed_slots: list[int]
+    revision: int
+    flushed_revision: int
+    dirty: bool
+    size: int
+
+
 class FaultConfig(BaseModel):
     delay_seconds: float | None = Field(default=None, ge=0)
     fail: bool | None = None

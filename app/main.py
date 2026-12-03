@@ -6,8 +6,10 @@ from fastapi import FastAPI, HTTPException
 
 from .config import Settings, load_settings
 from .faults import DiskWriteError, FaultController
-from .pool import BufferPool, EvictionError, PageNotFound
+from .pool import BufferPool, EvictionError, PageNotFound, SlotConflict
 from .schemas import (
+    ClaimRequest,
+    ClaimResult,
     FaultConfig,
     FlushResult,
     PageView,
@@ -98,6 +100,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=507, detail=f"disk write failed: {exc}"
             ) from exc
         return FlushResult(**result)
+
+    @app.post("/pages/{page_id}/claim", response_model=ClaimResult)
+    def claim_slots(page_id: str, body: ClaimRequest) -> ClaimResult:
+        try:
+            result = bp.claim_slots(page_id, body.slots)
+        except InvalidPageId as exc:
+            raise _invalid_page(exc) from exc
+        except ValueError as exc:
+            # Slot numbers outside the page's bitmap, empty groups, etc.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PageNotFound as exc:
+            raise HTTPException(
+                status_code=404, detail=f"page {exc.args[0]!r} does not exist"
+            ) from exc
+        except SlotConflict as exc:
+            # Whole group rejected; nothing was modified and (for a cold
+            # bitmap page) no eviction or flush was triggered.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "slot_conflict",
+                    "page_id": exc.page_id,
+                    "requested_slots": exc.requested_slots,
+                    "occupied_slots": exc.occupied_slots,
+                },
+            ) from exc
+        except EvictionError as exc:
+            # Making room for a cold bitmap page needed a flush that failed;
+            # the bitmap and the victim's modifications were preserved.
+            raise HTTPException(status_code=503, detail=f"claim failed: {exc}") from exc
+        return ClaimResult(**result)
 
     @app.get("/stats", response_model=Stats)
     def get_stats() -> Stats:

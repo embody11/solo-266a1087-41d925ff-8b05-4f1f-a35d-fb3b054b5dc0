@@ -121,3 +121,91 @@ def test_restart_serves_last_flushed_revision(tmp_path):
         assert body["text_utf8"] == "v2"
         assert body["revision"] == 2 and body["flushed_revision"] == 2
         assert c2.get("/pages/ghost").status_code == 404
+
+
+# ---------------------------------------------------------------- slot claims
+
+
+def test_claim_api_success_conflict_and_readback(client):
+    c, _ = client
+    c.put("/pages/bm", json={"text": ""})  # all-zero bitmap
+
+    r = c.post("/pages/bm/claim", json={"slots": [0, 1, 9]})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["claimed_slots"] == [0, 1, 9]
+    assert body["revision"] == 2 and body["flushed_revision"] == 0
+    assert body["dirty"] is True
+
+    # Whole group rejected; the occupied slots are reported.
+    r = c.post("/pages/bm/claim", json={"slots": [9, 10]})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["error"] == "slot_conflict"
+    assert detail["occupied_slots"] == [9]
+    assert detail["requested_slots"] == [9, 10]
+
+    # Nothing changed: revision and bits are untouched.
+    view = c.get("/pages/bm").json()
+    assert view["revision"] == 2
+    data = base64.b64decode(view["data_b64"])
+    assert data[0] == 0b0000_0011 and data[1] == 0b0000_0010  # slots 0,1 and 9
+
+    # The claim is in memory only until the regular flush interface is used.
+    r = c.post("/pages/bm/flush")
+    assert r.json()["newly_flushed_revision"] == 2
+
+
+def test_claim_api_errors(client):
+    c, _ = client
+    assert c.post("/pages/ghost/claim", json={"slots": [0]}).status_code == 404
+    c.put("/pages/bm", json={"text": ""})
+    # page_size=128 -> slots 0..1023
+    assert c.post("/pages/bm/claim", json={"slots": [1024]}).status_code == 400
+    assert c.post("/pages/bm/claim", json={"slots": [-1]}).status_code == 400
+    assert c.post("/pages/bm/claim", json={"slots": []}).status_code == 422
+    assert c.post("/pages/bm/claim", json={}).status_code == 422
+    assert c.post("/pages/.hidden/claim", json={"slots": [0]}).status_code == 400
+
+
+def test_claim_api_cold_page_conflict_and_eviction_failure(client):
+    """Cache size is 2: evict the bitmap page, then check cold-claim paths."""
+    c, _ = client
+    c.put("/pages/bm", json={"text": ""})
+    c.post("/pages/bm/claim", json={"slots": [0]})
+    c.post("/pages/bm/flush")  # durable bitmap: slot 0 taken
+    c.put("/pages/a", json={"text": "a"})
+    c.put("/pages/b", json={"text": "b"})  # both dirty; 'bm' evicted
+    assert "bm" not in c.get("/stats").json()["cached_page_ids"]
+
+    # Break the disk: any eviction flush would now fail.
+    c.post("/admin/faults", json={"fail": True})
+
+    # Conflicting claim on the cold page: 409 straight away, no eviction.
+    r = c.post("/pages/bm/claim", json={"slots": [0]})
+    assert r.status_code == 409
+    assert r.json()["detail"]["occupied_slots"] == [0]
+    stats = c.get("/stats").json()
+    assert set(stats["cached_page_ids"]) == {"a", "b"}
+    assert stats["dirty_pages"] == 2
+
+    # A conflicting claim on a CACHED page (cache full, disk broken) also
+    # answers directly: text "a" is byte 0x61, so slot 0 is taken.
+    r = c.post("/pages/a/claim", json={"slots": [0]})
+    assert r.status_code == 409
+    assert r.json()["detail"]["occupied_slots"] == [0]
+    assert set(c.get("/stats").json()["cached_page_ids"]) == {"a", "b"}
+
+    # Claiming a free slot needs room -> eviction flush fails -> 503.
+    r = c.post("/pages/bm/claim", json={"slots": [1]})
+    assert r.status_code == 503
+    assert "claim failed" in r.json()["detail"]
+    assert set(c.get("/stats").json()["cached_page_ids"]) == {"a", "b"}
+
+    # Disk healthy again: the same claim succeeds and the bitmap has both bits.
+    c.post("/admin/faults", json={"fail": False})
+    r = c.post("/pages/bm/claim", json={"slots": [1]})
+    assert r.status_code == 200, r.text
+    assert r.json()["revision"] == 3
+    data = base64.b64decode(c.get("/pages/bm").json()["data_b64"])
+    assert data[0] == 0b0000_0011

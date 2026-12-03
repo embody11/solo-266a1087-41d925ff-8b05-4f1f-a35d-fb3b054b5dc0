@@ -76,6 +76,37 @@ def main(base_url: str) -> None:
                {"status": ok.status_code, "body": ok.json(),
                 "stats": cli.get("/stats").json()})
 
+        # ---- concurrent slot claims ------------------------------------
+        bm = f"adv-bitmap-{suffix}"
+        cli.put(f"/pages/{bm}", json={"text": ""})  # all-zero bitmap
+
+        def claim(box: dict, key: str, slots: list[int]) -> None:
+            r = cli.post(f"/pages/{bm}/claim", json={"slots": slots})
+            box[key] = {"status": r.status_code, "body": r.json()}
+
+        # Two threads racing for overlapping slot groups: exactly one wins.
+        overlap: dict = {}
+        t1 = threading.Thread(target=claim, args=(overlap, "A [10,11,12]", [10, 11, 12]))
+        t2 = threading.Thread(target=claim, args=(overlap, "B [12,13,14]", [12, 13, 14]))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        pretty("overlapping concurrent claims: exactly one winner (409 names slot 12)", overlap)
+
+        # Disjoint groups claimed in parallel all succeed.
+        disjoint: dict = {}
+        threads = [
+            threading.Thread(target=claim, args=(disjoint, f"T{k} {[k * 8, k * 8 + 1]}", [k * 8, k * 8 + 1]))
+            for k in range(4)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        pretty("four disjoint concurrent claims: all succeed", disjoint)
+        pretty("bitmap page after the claims", cli.get(f"/pages/{bm}").json())
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

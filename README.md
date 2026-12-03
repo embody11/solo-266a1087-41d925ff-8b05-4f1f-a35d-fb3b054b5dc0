@@ -4,6 +4,11 @@
 读页同时返回**当前修订号**与**已落盘修订号**；缓存满时按 LRU 换页，换页所需
 刷盘失败会保留原页修改并返回换页失败；重启后从磁盘读回各页最后一次落盘的版本。
 
+另提供**位图槽位申领**接口：把任意页当作位图（0 号槽 = 首字节最低位，位值 0 表示
+空闲），并行插入记录的各线程可原子申领一组槽位——全空才一起置位并让页修订号 +1，
+有槽已占则整组拒绝并报出被占槽号；位图页已换出也能申领，缓存满时槽冲突直接返回，
+不引发换页或刷盘。
+
 ## 目录结构
 
 ```
@@ -11,14 +16,15 @@ app/
   config.py     环境变量配置（页大小、缓存页数、数据目录、初始故障参数）
   faults.py     磁盘写故障注入（可运行时调慢/调失败）
   storage.py    本地磁盘页存储（每页一个文件，临时文件 + fsync + 原子 rename）
-  pool.py       缓冲池核心：逐页锁、刷盘锁、LRU 淘汰与失败保留
+  bitmap.py     位图槽位编号与置位/查询（槽 n = 第 n//8 字节的第 n%8 位）
+  pool.py       缓冲池核心：逐页锁、刷盘锁、LRU 淘汰与失败保留、槽位申领
   schemas.py    请求/响应模型
   main.py       FastAPI 应用（create_app 工厂 + uvicorn 入口 app）
-  tests/        pytest：语义、并发、故障、重启恢复、随机压力
+  tests/        pytest：语义、并发、故障、重启恢复、槽位申领、随机压力
 Dockerfile      python:3.11-slim，单进程 uvicorn
 docker-compose.yml
-demo.sh         curl+jq 端到端演示（含慢盘、失败盘、换页失败）
-demo_advanced.py  带真实后台线程的演示（可直接看到同页再写不被阻塞）
+demo.sh         curl+jq 端到端演示（含慢盘、失败盘、换页失败、槽位申领）
+demo_advanced.py  带真实后台线程的演示（可直接看到同页再写不被阻塞、并发申领只胜一笔）
 ```
 
 ## 用 Docker Compose 启动
@@ -61,6 +67,7 @@ curl -s -X POST localhost:8000/admin/faults \
 | `GET /health` | 健康检查 |
 | `GET /pages/{page_id}` | 读页：返回 `revision`（当前修订）、`flushed_revision`（已落盘修订）、`dirty`、数据 |
 | `PUT /pages/{page_id}` | 写页（内存），body 为 `{"text": "..."}` 或 `{"data_b64": "..."}`，修订号 +1 |
+| `POST /pages/{page_id}/claim` | 位图槽位申领，body 为 `{"slots": [..]}`；全空则一起置位、修订号 +1，否则 409 报被占槽号 |
 | `POST /pages/{page_id}/flush` | 刷盘；只确认本次实际写入的修订（`newly_flushed_revision`，无新修订时为 null） |
 | `GET /stats` | 缓存页数、脏页数、缓存页 id 列表、故障状态 |
 | `GET/POST /admin/faults` | 查看/修改磁盘故障注入 |
@@ -98,6 +105,31 @@ docker compose restart bufferpool
 curl -s localhost:8000/pages/p1
 ```
 
+### 槽位申领演示
+
+```bash
+# 1) 建一个全零位图页，申领 0、1、2 号槽（修订号 +1，改动留在内存）
+curl -s -X PUT localhost:8000/pages/bm -H 'Content-Type: application/json' -d '{"text":""}'
+curl -s -X POST localhost:8000/pages/bm/claim -H 'Content-Type: application/json' -d '{"slots":[0,1,2]}'
+
+# 2) 组内有一个槽被占（2 号）→ 整组拒绝，HTTP 409 报出被占槽号，位图与修订号不变
+curl -s -X POST localhost:8000/pages/bm/claim -H 'Content-Type: application/json' -d '{"slots":[2,3]}'
+
+# 3) 并发申领：两个有重叠的申领同时发，只成功一笔；互不重叠则都成功
+curl -s -X POST localhost:8000/pages/bm/claim -H 'Content-Type: application/json' -d '{"slots":[10,11,12]}' &
+curl -s -X POST localhost:8000/pages/bm/claim -H 'Content-Type: application/json' -d '{"slots":[12,13,14]}' &
+wait
+
+# 4) 冷页冲突：位图页被换出、缓存已满且磁盘写失败时，冲突申领仍直接返回 409，
+#    不引发换页或刷盘；申领空闲槽需要腾位，腾位刷盘失败则申领失败（503），原位图保留
+curl -s -X POST localhost:8000/pages/bm/flush
+#   ……写满缓存的其他页把 bm 挤出去，再打开 BP 写故障（POST /admin/faults {"fail": true}）……
+curl -s -X POST localhost:8000/pages/bm/claim -H 'Content-Type: application/json' -d '{"slots":[0]}'   # 409
+curl -s -X POST localhost:8000/pages/bm/claim -H 'Content-Type: application/json' -d '{"slots":[40]}'  # 503
+```
+
+以上第 3、4 步的完整可运行版本见 `demo.sh` 第 4 节。
+
 完整脚本演示：
 
 ```bash
@@ -121,6 +153,25 @@ python demo_advanced.py              # 需要 httpx（requirements 已含）
   受害者；若它是脏页，先在淘汰流程里刷盘，刷成功才移出缓存。刷盘失败时：
   受害者的数据、修订号、已落盘修订号全部不变，继续留在缓存，接口返回
   `503 replacement failed ... modifications were preserved`。
+- **位图槽位申领**（`POST /pages/{page_id}/claim`，body `{"slots": [..]}`）：
+  - 槽位编号：0 号槽是首字节最低位，槽 n 是第 `n//8` 字节的第 `n%8` 位；
+    位值 0 表示空闲。一页共 `page_size * 8` 个槽，越界/空组/非整数返回 400/422。
+  - 原子性：所选槽**全空**才一起置位，页修订号 +1，改动只留在内存，
+    之后用原有的读页/刷盘接口观察与落盘；任何一个槽已占则**整组拒绝**，
+    位图与修订号都不变，返回 409 并在 `detail.occupied_slots` 里报出全部被占槽号。
+  - 并发：对原本空闲槽位的并发申领在页锁内串行化——两笔有重叠只成功一笔
+    （败者收到 409），互不重叠则都成功；同一槽永远不会被发出两次。
+  - 冷页（位图页已换出）：先**直接读磁盘上的位图**做冲突检查，不把页插入缓存，
+    因此即使缓存已满，槽冲突也直接返回 409，不引发换页或刷盘；只有全空的申领
+    才把页换入缓存（可能触发淘汰）。为腾位而做的刷盘失败时，申领失败（503），
+    磁盘上的原位图与被淘汰页的内存修改都保持不变。
+  - 页不存在返回 404；申领成功响应含 `claimed_slots`、`revision`、
+    `flushed_revision`、`dirty`。
+- **换页竞态防护**：页项被移出缓存后会被标记为 `detached`（在页锁内设置），
+  写入与申领在持锁修改前检查该标记，命中则重取新页项重试——页在"取得"与
+  "加锁"之间被淘汰时，修改不会落在已脱落的页项上被静默丢弃。淘汰目标选择
+  会跳过"正在加载的页本身"，且当所有候选都在被淘汰时等待进行中的淘汰完成，
+  而不是让调用方空转重试。
 - **锁顺序**：全局统一为 `注册表锁 → 页锁`、`flush_lock → 页锁`、
   `flush_lock → 注册表锁`，不存在反向嵌套（压力测试曾暴露一处反向嵌套，已修复）。
 - **重启恢复**：进程不持久化内存状态；重启后首次读页从对应 `.page` 文件载入，
@@ -148,8 +199,10 @@ python -m pytest app/tests -q
 
 覆盖：读写与修订号语义、刷盘确认范围、超长页拒绝、LRU 淘汰、脏页先刷后淘汰、
 换页失败保留修改、刷盘失败保持脏页、重启恢复、非法页 id、慢盘下同页再写与
-他页并发、刷盘修订有序、并发写修订连续、以及 6 线程混合读写刷盘/故障的随机
-压力测试（检测死锁与状态一致性）。
+他页并发、刷盘修订有序、并发写修订连续；槽位申领的置位与修订号语义、整组拒绝
+与占用槽上报、冷页申领、缓存满+坏盘下冷页冲突不换页不刷盘、腾位刷盘失败保留
+原位图、并发重叠/不相交/混合申领（同槽不重复发放）、换页抖动下申领不丢失；
+以及 6 线程混合读写刷盘/故障的随机压力测试（检测死锁与状态一致性）。
 
 ## 已知限制 / 未完成事项
 
@@ -159,6 +212,11 @@ python -m pytest app/tests -q
 - 故障注入是进程级开关（所有页统一延迟/失败），不能按页或按概率注入。
 - 没有后台异步刷盘线程：落盘只由显式 `flush` 或换页触发；进程被 SIGKILL 时
   未落盘修订按预期丢失。
+- 槽位只有申领没有释放接口（位只能 0→1）；`PUT` 整页覆盖会绕过申领语义直接
+  重写位图（可清掉已申领的位），两条写入路径之间不做互斥保护，调用方需自行
+  约定位图页只走申领接口。
+- 缓存极小（如 1 页）且多线程同时加载**不同**热页时，换页会反复互相挤占，
+  请求可能收到可重试的 503；相同页的并发加载已做防互相淘汰处理。
 - 未做鉴权，管理接口可直接改变磁盘故障行为，只适合本地/受信网络演示。
 - 本环境没有 Docker 守护进程，Dockerfile/compose 仅做了语法与配置核对，
   未实际构建镜像；端到端实测是用本机 Python 虚拟环境等价运行完成的。

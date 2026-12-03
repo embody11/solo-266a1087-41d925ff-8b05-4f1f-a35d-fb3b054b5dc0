@@ -16,6 +16,21 @@ Concurrency model (single process, multiple worker threads)
   (``revision == flushed_revision``). When room must be made, the victim is
   flushed first; if that flush fails the victim keeps all its modifications,
   stays in the cache and the caller receives :class:`EvictionError`.
+* An entry that has left the cache for good is marked ``detached`` under its
+  own lock. Mutations (writes, slot claims) check the flag under the same
+  lock and retry on a fresh entry, so a page that is evicted between "obtain"
+  and "lock" can never swallow a modification silently.
+
+Slot claims
+-----------
+:meth:`BufferPool.claim_slots` treats a page as a bitmap (see ``bitmap.py``)
+and atomically sets a group of slots: either every requested slot is free and
+all are claimed at once (revision + 1), or the whole group is rejected with a
+:class:`SlotConflict` naming the occupied slots. If the bitmap page is not
+cached, the on-disk bitmap is inspected *without* inserting the page into the
+cache, so a conflict is reported without triggering any eviction or flush;
+only an all-free group pays for loading the page (which may evict, and a
+failing eviction flush fails the claim while leaving the bitmap untouched).
 """
 
 from __future__ import annotations
@@ -23,20 +38,52 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 
+from .bitmap import normalize_slots, occupied_slots, set_slots
 from .faults import FaultController
+from .storage import PageNotFound as StoragePageNotFound
 from .storage import PageStorage, validate_page_id
 
 
 class EvictionError(RuntimeError):
-    """Raised when a page replacement cannot be completed."""
+    """Raised when a page replacement cannot be completed.
 
-    def __init__(self, message: str, *, page_id: str | None = None) -> None:
+    ``transient`` marks contention that resolves by itself shortly (another
+    thread is mid-eviction); internal obtain loops retry those. A failed
+    eviction *flush* is never transient and always propagates.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        page_id: str | None = None,
+        transient: bool = False,
+    ) -> None:
         super().__init__(message)
         self.page_id = page_id
+        self.transient = transient
 
 
 class PageNotFound(KeyError):
     """Raised when neither the cache nor the disk knows a page."""
+
+
+class SlotConflict(RuntimeError):
+    """Raised when a slot claim finds some of the requested slots occupied."""
+
+    def __init__(
+        self,
+        page_id: str,
+        requested_slots: list[int],
+        occupied: list[int],
+    ) -> None:
+        super().__init__(
+            f"slot claim on page {page_id!r} rejected: "
+            f"slots already occupied: {occupied}"
+        )
+        self.page_id = page_id
+        self.requested_slots = list(requested_slots)
+        self.occupied_slots = list(occupied)
 
 
 @dataclass
@@ -48,6 +95,11 @@ class PageEntry:
     cond: threading.Condition = field(init=False)
     flush_lock: threading.Lock = field(default_factory=threading.Lock)
     evicting: bool = False
+    # Set once the entry has been removed from the registry for good. A
+    # detached entry can never be modified again, so its contents always
+    # match what is on disk; mutators that find themselves holding a
+    # detached entry must retry against the registry.
+    detached: bool = False
 
     def __post_init__(self) -> None:
         self.cond = threading.Condition(self.lock)
@@ -123,7 +175,13 @@ class BufferPool:
 
             if not create and not self._storage.exists(page_id):
                 raise PageNotFound(page_id)
-            self._ensure_capacity()
+            try:
+                self._ensure_capacity(loading=page_id)
+            except EvictionError as exc:
+                if not exc.transient:
+                    raise
+                # Another thread is mid-eviction; a slot frees up shortly.
+                continue
             with self._registry_lock:
                 entry = self._pages.get(page_id)
                 if entry is None:
@@ -141,18 +199,15 @@ class BufferPool:
         raise EvictionError("cache entry was repeatedly evicted by concurrent work; retry")
 
     # -------------------------------------------------------------- capacity
-    def _ensure_capacity(self) -> None:
-        with self._registry_lock:
-            if len(self._pages) < self.max_cached_pages:
-                return
-        self._evict_one()
-        # The eviction may have been for a slot that was freed concurrently;
-        # recheck so we never evict more than necessary.
-        with self._registry_lock:
-            if len(self._pages) >= self.max_cached_pages:
-                self._evict_one()
+    def _ensure_capacity(self, loading: str | None = None) -> None:
+        for _ in range(50):
+            with self._registry_lock:
+                if len(self._pages) < self.max_cached_pages:
+                    return
+            self._evict_one(skip=loading)
+        raise EvictionError("could not make room in the cache; retry")
 
-    def _evict_one(self) -> None:
+    def _evict_one(self, skip: str | None = None) -> None:
         """Evict the LRU page, making its current revision durable first.
 
         Eligibility rule: a page may only leave the cache once its current
@@ -160,19 +215,44 @@ class BufferPool:
         dirty victim is flushed and then dropped. If that flush fails the
         victim keeps all of its in-memory modifications, stays cached and the
         caller receives :class:`EvictionError`.
+
+        ``skip`` names a page the caller is about to load: evicting the very
+        page being loaded would be pointless (its fresh entry is discovered
+        on retry), so it is never chosen as the victim. If every candidate
+        is already being evicted by other threads, this waits for one of
+        those evictions to finish instead of failing; the caller re-checks
+        capacity afterwards.
         """
         with self._registry_lock:
             victim_id: str | None = None
             victim: PageEntry | None = None
+            in_progress: PageEntry | None = None
             for page_id, entry in self._pages.items():  # LRU -> MRU order
+                if page_id == skip:
+                    continue
                 with entry.lock:
                     if entry.evicting:
+                        if in_progress is None:
+                            in_progress = entry
                         continue
                     entry.evicting = True
                     victim_id, victim = page_id, entry
                     break
-            if victim is None:
-                raise EvictionError("no eviction candidate available (all pages are being evicted)")
+        if victim is None:
+            if in_progress is not None:
+                # Another thread is mid-eviction (possibly blocked on a slow
+                # flush). Wait for it to free a slot rather than failing or
+                # busy-spinning; _ensure_capacity re-checks afterwards. The
+                # wait happens WITHOUT the registry lock: the evictor needs
+                # that lock to finish its work.
+                with in_progress.lock:
+                    while in_progress.evicting:
+                        in_progress.cond.wait()
+                return
+            raise EvictionError(
+                "no eviction candidate available (all pages are being evicted)",
+                transient=True,
+            )
 
         assert victim_id is not None and victim is not None
         try:
@@ -195,6 +275,7 @@ class BufferPool:
                     self._pages.pop(victim_id, None)
                 with victim.lock:
                     victim.evicting = False
+                    victim.detached = True
                     victim.cond.notify_all()
         except OSError as exc:
             with victim.lock:
@@ -232,10 +313,96 @@ class BufferPool:
         # Normalize to the fixed page size; short writes are zero-padded.
         data = data + b"\x00" * (self.page_size - len(data))
 
-        entry = self._obtain_entry(page_id, create=True)
+        for _ in range(50):
+            entry = self._obtain_entry(page_id, create=True)
+            with entry.lock:
+                if entry.evicting or entry.detached:
+                    # The entry was evicted between obtain and lock; a write
+                    # here would never be seen again. Retry on a fresh entry.
+                    continue
+                entry.revision += 1
+                entry.data = data
+                revision = entry.revision
+                flushed_revision = entry.flushed_revision
+                break
+        else:
+            raise EvictionError("cache entry was repeatedly evicted by concurrent work; retry")
+        with self._registry_lock:
+            if page_id in self._pages:
+                self._touch_locked(page_id)
+        return {
+            "page_id": page_id,
+            "revision": revision,
+            "flushed_revision": flushed_revision,
+            "dirty": revision != flushed_revision,
+            "size": self.page_size,
+        }
+
+    # ------------------------------------------------------------ slot claims
+    def claim_slots(self, page_id: str, slots: list[int]) -> dict:
+        """Atomically claim a group of bitmap slots on an existing page.
+
+        Slot ``n`` is bit ``n % 8`` of byte ``n // 8`` (slot 0 is the least
+        significant bit of the first byte); a 0 bit means free. If every
+        requested slot is free, all of them are set at once and the page
+        revision advances by one; the modification stays in memory and
+        follows the usual read/flush interfaces. If any requested slot is
+        already taken, nothing is changed and :class:`SlotConflict` reports
+        the occupied slot numbers.
+
+        When the bitmap page is not cached, the on-disk bitmap is checked
+        first *without* inserting the page into the cache: a conflict is
+        therefore reported without any eviction or flush, even when the
+        cache is full. Only an all-free group loads the page, which may
+        require an eviction; if the flush needed for that eviction fails,
+        the claim fails with :class:`EvictionError` and the bitmap (in
+        memory and on disk) is left untouched.
+        """
+        validate_page_id(page_id)
+        wanted = normalize_slots(slots, self.page_size)
+        for _ in range(50):
+            entry = self._acquire_existing(page_id)
+            if entry is None:
+                entry = self._load_for_claim(page_id, wanted)
+                if entry is None:
+                    continue  # page got cached meanwhile; use the live entry
+            result = self._claim_on_entry(page_id, entry, wanted)
+            if result is not None:
+                return result
+        raise EvictionError("claim could not be completed: page kept being evicted; retry")
+
+    def _load_for_claim(self, page_id: str, wanted: list[int]) -> PageEntry | None:
+        """Cold-page claim path: peek at the on-disk bitmap before paying for
+        a cache slot. Returns ``None`` if the page appeared in the cache
+        meanwhile (the caller then retries against the live entry)."""
+        try:
+            stored = self._storage.read(page_id)
+        except StoragePageNotFound:
+            raise PageNotFound(page_id) from None
+        occupied = occupied_slots(stored.data, wanted)
+        if occupied:
+            # A page that is not cached cannot have in-memory modifications
+            # (detached entries are immutable), so the disk bitmap is
+            # authoritative -- unless it was (re-)cached in the meantime.
+            if self._acquire_existing(page_id) is not None:
+                return None
+            raise SlotConflict(page_id, wanted, occupied)
+        # All free on disk: load the page (may evict; a failing eviction
+        # flush raises EvictionError and leaves this bitmap untouched).
+        return self._obtain_entry(page_id, create=False)
+
+    def _claim_on_entry(self, page_id: str, entry: PageEntry, wanted: list[int]) -> dict | None:
+        """Check-and-set on a cached entry. Returns ``None`` when the entry
+        was being evicted or already detached, in which case the caller
+        retries so the claim lands on the registered entry."""
         with entry.lock:
+            if entry.evicting or entry.detached:
+                return None
+            occupied = occupied_slots(entry.data, wanted)
+            if occupied:
+                raise SlotConflict(page_id, wanted, occupied)
+            entry.data = set_slots(entry.data, wanted)
             entry.revision += 1
-            entry.data = data
             revision = entry.revision
             flushed_revision = entry.flushed_revision
         with self._registry_lock:
@@ -243,6 +410,7 @@ class BufferPool:
                 self._touch_locked(page_id)
         return {
             "page_id": page_id,
+            "claimed_slots": list(wanted),
             "revision": revision,
             "flushed_revision": flushed_revision,
             "dirty": revision != flushed_revision,
